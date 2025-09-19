@@ -1,0 +1,319 @@
+import React, { useState, useMemo, useEffect } from 'react';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
+import { create } from 'zustand';
+
+// --- GEMINI API INTEGRATION ---
+const callGeminiAPI = async (prompt, retries = 3, delay = 1000) => {
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent`;
+    const payload = { contents: [{ parts: [{ text: prompt }] }] };
+
+    for (let i = 0; i < retries; i++) {
+        try {
+            const response = await fetch(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+            const result = await response.json();
+            const candidate = result.candidates?.[0];
+            if (candidate?.content?.parts?.[0]?.text) {
+                return candidate.content.parts[0].text;
+            }
+            throw new Error("Invalid response structure from API.");
+        } catch (error) {
+            console.error(`API call attempt ${i + 1} failed:`, error);
+            if (i === retries - 1) return `Error: Could not get a response from the AI Mentor.`;
+            await new Promise(res => setTimeout(res, delay * Math.pow(2, i)));
+        }
+    }
+};
+
+
+// --- STATE MANAGEMENT (ZUSTAND) ---
+// This is the new "brain" of our application. It holds all the data for our simulation.
+const useGameStore = create((set, get) => ({
+    // Core Stats
+    turn: 1, // Represents the current year
+    cash: 50000,
+    teamMorale: 70, // 0-100
+    productQuality: 50, // 0-100
+    marketPenetration: 10, // 0-100
+    gameOver: false,
+    victory: false,
+    
+    // History for the chart
+    history: [{ turn: 0, cash: 50000, productQuality: 50, marketPenetration: 10 }],
+
+    // Current event
+    currentEvent: null,
+    aiMentorAdvice: '',
+    isLoadingAI: false,
+
+    // The core game logic function
+    advanceTurn: (choice) => {
+        if (get().gameOver) return;
+
+        const { cash, teamMorale, productQuality, marketPenetration, turn } = get();
+        let newCash = cash;
+        let newMorale = teamMorale;
+        let newQuality = productQuality;
+        let newMarket = marketPenetration;
+
+        // 1. Apply effects of the player's choice
+        newCash += choice.effects.cash || 0;
+        newMorale += choice.effects.teamMorale || 0;
+        newQuality += choice.effects.productQuality || 0;
+        newMarket += choice.effects.marketPenetration || 0;
+
+        // 2. Apply ongoing yearly effects (burn rate, market growth, etc.)
+        const burnRate = 15000 + (productQuality * 100) + (marketPenetration * 150);
+        newCash -= burnRate; // Yearly burn rate
+        newMorale -= 5; // Natural morale decay
+        newMarket = Math.max(0, newMarket + (productQuality / 10) - (marketPenetration/20) ); // Organic growth/decay
+
+        // 3. Clamp values
+        newMorale = Math.max(0, Math.min(100, newMorale));
+        newQuality = Math.max(0, Math.min(100, newQuality));
+        newMarket = Math.max(0, Math.min(100, newMarket));
+
+        const newTurn = turn + 1;
+        const newHistory = [...get().history, { turn: newTurn, cash: newCash, productQuality: newQuality, marketPenetration: newMarket }];
+
+        // 4. Check for Game Over / Victory conditions
+        let isGameOver = false;
+        let isVictory = false;
+        if (newCash <= 0) {
+            isGameOver = "You ran out of money! The startup has failed.";
+        }
+        if (newMarket >= 100) {
+            isVictory = "You've achieved 100% market penetration! Your startup is a massive success!";
+        }
+        if (newTurn > 20) {
+            isGameOver = "You've reached the 20-year mark without a clear victory. The journey ends here.";
+        }
+
+        set({
+            cash: Math.round(newCash),
+            teamMorale: Math.round(newMorale),
+            productQuality: Math.round(newQuality),
+            marketPenetration: Math.round(newMarket),
+            turn: newTurn,
+            history: newHistory,
+            gameOver: isGameOver,
+            victory: isVictory,
+        });
+
+        // 5. Generate the next event if the game is not over
+        if (!isGameOver && !isVictory) {
+            get().generateNewEvent();
+        }
+    },
+    
+    // Event Generation Logic
+    generateNewEvent: async () => {
+        const { cash, teamMorale, productQuality, marketPenetration } = get();
+        set({ isLoadingAI: true, aiMentorAdvice: '' });
+        
+        const context = `
+            You are an AI startup mentor. A founder needs your advice.
+            Current State of their Startup:
+            - Cash: $${cash.toLocaleString()}
+            - Team Morale: ${teamMorale}/100
+            - Product Quality: ${productQuality}/100
+            - Market Penetration: ${marketPenetration}/100
+
+            Based on this, generate a single, compelling event or dilemma the founder faces *this year*.
+            Then, create 3 distinct, strategic choices for them to make.
+            Each choice must have clear, numerical effects on cash, teamMorale, productQuality, or marketPenetration.
+            The effects should be balanced (e.g., a choice that boosts market share should cost cash).
+            
+            Format your response ONLY as a JSON object, with no other text before or after it.
+            Example JSON format:
+            {
+              "title": "Event Title Here",
+              "description": "Event description here.",
+              "choices": [
+                { "text": "Choice 1 text.", "effects": { "cash": -20000, "marketPenetration": 10 } },
+                { "text": "Choice 2 text.", "effects": { "teamMorale": 15, "productQuality": -5 } },
+                { "text": "Choice 3 text.", "effects": { "cash": 5000, "teamMorale": -10 } }
+              ]
+            }
+        `;
+
+        const result = await callGeminiAPI(context);
+        try {
+            // Clean the response from the AI to remove markdown fences (```json ... ```)
+            let cleanResult = result.trim();
+            if (cleanResult.startsWith("```json")) {
+                cleanResult = cleanResult.substring(7, cleanResult.length - 3).trim();
+            } else if (cleanResult.startsWith("```")) {
+                 cleanResult = cleanResult.substring(3, cleanResult.length - 3).trim();
+            }
+
+            const eventData = JSON.parse(cleanResult);
+            set({ currentEvent: eventData });
+            
+            // Now, get mentor advice
+            const adviceContext = `Based on the startup's current state and this event: ${eventData.title} - ${eventData.description}. Give a single, insightful sentence of advice to the founder.`;
+            const advice = await callGeminiAPI(adviceContext);
+            set({ aiMentorAdvice: advice, isLoadingAI: false });
+
+        } catch (e) {
+            console.error("Failed to parse event from AI:", e);
+            set({ isLoadingAI: false, aiMentorAdvice: "There was an error generating the next event. You could try advancing again." });
+        }
+    },
+    
+    // Start a new game
+    restartGame: () => {
+        set({
+            turn: 1,
+            cash: 50000,
+            teamMorale: 70,
+            productQuality: 50,
+            marketPenetration: 10,
+            gameOver: false,
+            victory: false,
+            history: [{ turn: 0, cash: 50000, productQuality: 50, marketPenetration: 10 }],
+            currentEvent: null,
+            aiMentorAdvice: ''
+        });
+        get().generateNewEvent();
+    }
+}));
+
+
+// --- UI COMPONENTS ---
+
+const StatCard = ({ label, value, unit = '' }) => (
+    <div className="bg-slate-100/80 p-4 rounded-xl text-center">
+        <p className="text-sm text-slate-500 font-medium">{label}</p>
+        <p className="text-2xl lg:text-3xl font-bold text-slate-800 tracking-tight">
+            {value.toLocaleString()}{unit}
+        </p>
+    </div>
+);
+
+const TimelineChart = () => {
+    const history = useGameStore(state => state.history);
+    return (
+        <div className="bg-white/70 backdrop-blur-sm rounded-2xl p-4 shadow-md border border-slate-200 h-96">
+            <h3 className="font-bold text-slate-800 mb-4">Startup Journey</h3>
+            <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={history} margin={{ top: 5, right: 20, left: -10, bottom: 40 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                    <XAxis dataKey="turn" label={{ value: 'Year', position: 'insideBottom', offset: -10 }} />
+                    <YAxis yAxisId="left" stroke="#38bdf8" />
+                    <YAxis yAxisId="right" orientation="right" stroke="#34d399" />
+                    <Tooltip contentStyle={{ backgroundColor: 'rgba(255, 255, 255, 0.8)', borderRadius: '0.5rem', border: '1px solid #e2e8f0' }} />
+                    <Legend verticalAlign="top" wrapperStyle={{paddingBottom: '20px'}}/>
+                    <Line yAxisId="left" type="monotone" dataKey="cash" stroke="#38bdf8" strokeWidth={2} name="Cash" dot={false} />
+                    <Line yAxisId="right" type="monotone" dataKey="productQuality" stroke="#34d399" strokeWidth={2} name="Product Quality" dot={false}/>
+                    <Line yAxisId="right" type="monotone" dataKey="marketPenetration" stroke="#fbbf24" strokeWidth={2} name="Market Share" dot={false}/>
+                </LineChart>
+            </ResponsiveContainer>
+        </div>
+    );
+};
+
+const EventDisplay = () => {
+    const { currentEvent, advanceTurn, aiMentorAdvice, isLoadingAI } = useGameStore();
+
+    if (isLoadingAI || !currentEvent) {
+        return (
+            <div className="text-center p-8">
+                <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-sky-500 mx-auto"></div>
+                <p className="mt-4 text-slate-600">BEKA is analyzing the market...</p>
+            </div>
+        );
+    }
+    
+    return (
+        <div>
+            <h2 className="text-xl font-bold text-slate-800">{currentEvent.title}</h2>
+            <p className="text-slate-600 my-4">{currentEvent.description}</p>
+            
+            {aiMentorAdvice && (
+                 <div className="my-4 p-3 bg-sky-100/70 border border-sky-200 rounded-lg">
+                    <p className="text-sm text-sky-800"><span className="font-bold">AI Mentor:</span> "{aiMentorAdvice}"</p>
+                </div>
+            )}
+
+            <div className="space-y-3 mt-6">
+                {currentEvent.choices.map((choice, index) => (
+                    <button
+                        key={index}
+                        onClick={() => advanceTurn(choice)}
+                        className="w-full text-left p-4 bg-white rounded-lg border border-slate-200 hover:bg-sky-50 hover:border-sky-300 transition-all duration-200 shadow-sm"
+                    >
+                        <p className="font-semibold text-slate-800">{choice.text}</p>
+                    </button>
+                ))}
+            </div>
+        </div>
+    );
+}
+
+const GameOverScreen = () => {
+    const { gameOver, victory, restartGame } = useGameStore();
+    const message = victory || gameOver;
+    
+    return (
+        <div className="text-center">
+            <h2 className={`text-3xl font-bold ${victory ? 'text-green-500' : 'text-red-500'}`}>
+                {victory ? "Victory!" : "Game Over"}
+            </h2>
+            <p className="text-slate-600 mt-4 text-lg">{message}</p>
+            <button
+                onClick={restartGame}
+                className="mt-8 px-8 py-3 bg-slate-800 text-white font-bold rounded-lg hover:bg-slate-700 transition"
+            >
+                Start a New Journey
+            </button>
+        </div>
+    );
+};
+
+
+// --- MAIN APP COMPONENT ---
+export default function App() {
+    const { turn, cash, teamMorale, productQuality, marketPenetration, gameOver, victory, restartGame } = useGameStore();
+
+    useEffect(() => {
+        // Start the game on initial load
+        restartGame();
+    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+    return (
+        <div className="min-h-screen bg-slate-50 font-sans text-slate-800 p-4 md:p-8">
+            <div className="max-w-screen-xl mx-auto">
+                <header className="text-center mb-6">
+                    <h1 className="text-3xl md:text-5xl font-extrabold tracking-tight text-slate-900">BEKA Life Sim: The Journey</h1>
+                    <p className="text-slate-500 mt-2 max-w-2xl mx-auto">Phase 1: Navigate the challenges of a startup, year by year. Your choices determine your destiny.</p>
+                </header>
+
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                    <StatCard label="Current Year" value={turn} />
+                    <StatCard label="Cash Reserves" value={`$${cash.toLocaleString()}`} />
+                    <StatCard label="Team Morale" value={teamMorale} unit="/100" />
+                    <StatCard label="Product Quality" value={productQuality} unit="/100" />
+                </div>
+                
+                <div className="grid lg:grid-cols-12 gap-6">
+                    <main className="lg:col-span-7 bg-white/70 backdrop-blur-sm rounded-2xl p-6 shadow-md border border-slate-200">
+                       {gameOver || victory ? <GameOverScreen /> : <EventDisplay />}
+                    </main>
+                    <aside className="lg:col-span-5">
+                       <TimelineChart />
+                    </aside>
+                </div>
+                
+                <footer className="text-center mt-8 text-xs text-slate-400">
+                    <p>© 2025 BEKA AI by BIKEABLE. Phase 1 Prototype.</p>
+                </footer>
+            </div>
+        </div>
+    );
+}
+
